@@ -531,3 +531,33 @@ def test_renta_fija_eleccion_manual_y_capital():
     t2 = rfj.evaluar(tasas, 91, 50.0, 0.03, 8.8)        # $50 no alcanza para un Bono M de $100
     tab, sel = rfj.seleccionar(t2, 91, "AGRESIVO")
     assert sel["tipo"] == "CETES" and not tab.loc[tab["tipo"] == "BONOS M", "elegible"].any()
+
+
+def test_analisis_por_accion_y_hojas_excel():
+    import io, openpyxl, xlsxwriter
+    from core import analisis_canasta as ac, reports_canasta as rc, reports_integral as ri
+    df = _serie(260)
+    mk = _serie(260, semilla=7) * 300
+    for d in (df, mk):
+        for c_ in ("Open", "High", "Low"):
+            d[c_] = d["Close"] if c_ not in d else d[c_]
+        d["Volume"] = d.get("Volume", 1000.0)
+    x = ac.analizar_accion({"nombre": "PRUEBA", "simbolo": "PRB.MX", "mercado": "BMV", "sector": "X", "beta": 1.0}, df, mk, {},
+                           dias=91, rf_corto_cont=0.07, rf_largo=0.09, prm=0.06, montos={"MODERADO": 100000.0})
+    assert {"tecnico", "tendencias", "riesgo", "derivados", "resumen"} <= set(x)
+    assert x["dcf"]["aviso"]                                     # sin estados financieros: no se inventa un DCF
+    buf = io.BytesIO()
+    wb = xlsxwriter.Workbook(buf, {"in_memory": True}); f = ri.F(wb)
+    d0 = wb.add_worksheet("NOTA ESTRUCTURADA"); d0.write_number("E4", 1e6); d0.write_number("E5", 91)
+    assert rc.agregar(wb, f, [x], "MODERADO", 18.0) == ["ANÁLISIS CANASTA", "AN PRB.MX"]
+    wb.close()
+    w = openpyxl.load_workbook(io.BytesIO(buf.getvalue()))["AN PRB.MX"]
+    assert w["E9"].value.startswith("=STDEV(") and w["E10"].value.startswith("=SLOPE(")   # riesgo con fórmulas
+
+
+def test_excel_normal_pdf_sin_error_de_precedencia():
+    """En Excel -x^2 = (−x)^2: la densidad normal se escribe con -0.5*x^2."""
+    import inspect
+    from core import reports_canasta as rc, reports_hojas10 as h10
+    for mod in (rc, h10):
+        assert "EXP(-0.5*" in inspect.getsource(mod)

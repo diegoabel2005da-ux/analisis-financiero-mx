@@ -31,6 +31,7 @@ def _pf_rec(p):
 
 
 def _bs(tipo, S, K, T, r, qd, sg):
+    S, K, T, r, qd, sg = (f"({v})" for v in (S, K, T, r, qd, sg))  # paréntesis: un strike como S*0.95 no altera LN(S/K)
     d1 = f"((LN({S}/{K})+({r}-{qd}+{sg}^2/2)*{T})/({sg}*SQRT({T})))"
     d2 = f"({d1}-{sg}*SQRT({T}))"
     if tipo == "CALL":
@@ -455,7 +456,7 @@ def hoja_black_scholes(wb, f, O):
     ws.merge_range(g0, 1, g0, 5, "SENSIBILIDADES (GRIEGAS)", f.head)
     for j, e in enumerate(["Griega", "Call", "Put", "Interpretación"]):
         ws.write(g0 + 1, 1 + j, e, f.head_t)
-    nd1 = "(EXP(-C15^2/2)/SQRT(2*PI()))"
+    nd1 = "(EXP(-0.5*C15^2)/SQRT(2*PI()))"  # en Excel -x^2 = (−x)^2
     gr = [("Delta", "=C21*C17", "=C21*(C17-1)", "Cambio de la prima por $1 de cambio en S"),
           ("Gamma", f"=C21*{nd1}/(C5*C14)", f"=C21*{nd1}/(C5*C14)", "Cambio de la delta por $1 de cambio en S"),
           ("Vega (por 1 punto de σ)", f"=C5*C21*{nd1}*SQRT(C7)/100", f"=C5*C21*{nd1}*SQRT(C7)/100", "Más volatilidad encarece calls y puts"),
@@ -752,11 +753,13 @@ def agregar_hojas(wb, f, p, X, fecha_val: dt.date | None = None):
     hoja_reporte(wb, f, p, X, {**D, "cap_rt": cap["rt"]}, fecha_val)
 
 
-def ordenar(wb):
-    """Coloca las hojas en el orden recomendado (las demás conservan su orden al final) y abre el DASHBOARD."""
+def ordenar(wb, extra: list[str] | None = None):
+    """Coloca las hojas en el orden recomendado (las del análisis por acción, `extra`, después del REPORTE EJECUTIVO;
+    las demás conservan su orden al final) y abre el DASHBOARD."""
     objs = wb.worksheets_objs
     por_nombre = {w.get_name(): w for w in objs}
-    nuevo = [por_nombre[n] for n in ORDEN if n in por_nombre] + [w for w in objs if w.get_name() not in ORDEN]
+    orden = ORDEN[:ORDEN.index(H_REP) + 1] + list(extra or []) + ORDEN[ORDEN.index(H_REP) + 1:]
+    nuevo = [por_nombre[n] for n in orden if n in por_nombre] + [w for w in objs if w.get_name() not in orden]
     objs[:] = nuevo
     for i, w in enumerate(objs):
         w.index = i

@@ -61,6 +61,8 @@ Lo único manual: precios observados de futuros, primas de opciones y AIM de Mex
 
 **Excel de la nota (formato INTEGRAL):** abre en la hoja DASHBOARD, donde se capturan monto, horizonte, prima de mercado, tasa y tope de primas. Siguen las 10 hojas recomendadas por el Proyecto Integrador (PERFIL, RENTA FIJA, MERCADO DE CAPITALES, FUTUROS MULTIACTIVO, OPCIONES Y ESTRATEGIAS, BLACK-SCHOLES, DIVERSIFICACIÓN, ESCENARIOS DE LA NOTA y REPORTE EJECUTIVO), el motor NOTA ESTRUCTURADA y las hojas del formato del curso. Todo está conectado por fórmulas.
 
+**Análisis por acción (pestaña 9 de la nota):** cada acción de la canasta recibe los análisis de las secciones 4 a 13 (mercado, riesgo, técnico, patrones, fundamentales, DCF, opciones, estrategias y cobertura con futuros). Son informativos. En el Excel aparecen como ANÁLISIS CANASTA y una hoja AN <ticker> por acción, y en el reporte ejecutivo PDF como una sección propia. Para las acciones de EE.UU. se usan las tasas del Tesoro publicadas en Yahoo (^IRX y ^TNX).
+
 ## Fuentes y limitaciones (importante)
 - **Precios:** Yahoo Finance es un proveedor secundario con retraso; no es el cierre oficial de la BMV. Puedes reconciliar
   contra un archivo oficial en *Datos históricos*.

@@ -610,6 +610,11 @@ def excel_integral(estudio: dict, p: dict, incluir_plataforma: bool = True) -> b
             rn = hoja_nota(wb, f, pn, info["ult"], respuestas=pn.get("respuestas"), fuentes=pn.get("fuentes"), usdmxn=pn.get("usdmxn", 18.0))
             from . import reports_hojas10 as h10
             h10.agregar_hojas(wb, f, pn, rn["excel"], pn.get("fecha_valuacion"))
+            hojas_canasta = []
+            if pn.get("analisis_canasta"):
+                from . import reports_canasta as rc
+                pf_ref = "PERSONALIZADO" if "PERSONALIZADO" in pn["perfiles"] else pn["perfiles"][0]
+                hojas_canasta = rc.agregar(wb, f, pn["analisis_canasta"], pf_ref, float(pn.get("usdmxn", 18.0)))
         # gráficas de la hoja BS (straddle long put / long call), como en el archivo de referencia
         ws_bs = wb.get_worksheet_by_name(H_BS)
         for titulo, pos, color in [("LONG PUT", "B22", TURQ), ("LONG CALL", "I22", AZUL)]:
@@ -622,7 +627,7 @@ def excel_integral(estudio: dict, p: dict, incluir_plataforma: bool = True) -> b
             resto = [h for h in rp.HOJAS if h not in ("Portada", "Datos históricos")]
             rp.escribir_hojas(xw, estudio, resto)
         if p.get("nota"):
-            h10.ordenar(wb)
+            h10.ordenar(wb, hojas_canasta)
     return buf.getvalue()
 
 

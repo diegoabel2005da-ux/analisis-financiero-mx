@@ -11,7 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from core import nota as nt, reports_integral as ri, risk, technical as ta, futuros_multi as fm, perfil as pfm
-from core import renta_fija as rfj, reporte_nota as rn
+from core import renta_fija as rfj, reporte_nota as rn, analisis_canasta as ac
 from . import common as cm
 
 # Tasas de respaldo con fuente y fecha (se usan sólo si Banxico no responde o no hay token)
@@ -113,6 +113,68 @@ def _datos_canasta(simbolos: tuple, inicio, fin):
     return pd.DataFrame(filas), corr
 
 
+def _tasa_yahoo(simbolo: str, inicio, fin) -> tuple[float, str]:
+    """Rendimiento en % publicado por Yahoo (^IRX T-bill 13 semanas, ^TNX Tesoro 10 años) → fracción."""
+    d, _, _ = cm.historico(simbolo, inicio, fin, simbolo)
+    if d.empty:
+        return np.nan, f"{simbolo}: sin datos"
+    v = float(d["Close"].dropna().iloc[-1]) / 100
+    return (v, f"{simbolo} {v:.2%} (Yahoo, {d.index.max().date()})") if 0 < v < 0.2 else (np.nan, f"{simbolo}: valor fuera de rango")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _analisis_accion(accion: tuple, inicio, fin, dias: int, rf_c_mx: float, rf_l_mx: float, prm: float, montos: tuple,
+                     usdmxn: float, ancho: float):
+    nombre, simbolo, mercado, sector, beta = accion
+    a = {"nombre": nombre, "simbolo": simbolo, "mercado": mercado, "sector": sector, "beta": beta}
+    df, _, err = cm.historico(simbolo, inicio, fin, nombre)
+    if err or df.empty or len(df) < 40:
+        return {"accion": a, "error": err or "Menos de 40 precios en el período"}
+    mk, _, _ = cm.historico("^MXX", inicio, fin, "S&P/BMV IPC")
+    us = ac.es_us(mercado, simbolo)
+    sp = cm.historico("^GSPC", inicio, fin, "S&P 500")[0] if us else None
+    inf, _ = cm.info(simbolo)
+    fuentes_t = ["Tasas MX: Cetes (corto) y Bono M 10 años (largo), Banxico"]
+    rf_c, rf_l = rf_c_mx, rf_l_mx
+    if us:
+        irx, f1 = _tasa_yahoo("^IRX", inicio, fin)
+        tnx, f2 = _tasa_yahoo("^TNX", inicio, fin)
+        rf_c = math.log(1 + irx * dias / 360) / (dias / 365) if not np.isnan(irx) else np.nan
+        rf_l = tnx
+        fuentes_t = [f1, f2]
+    q = 0.0
+    try:
+        rt_, _ = ac.fd.ratios((inf or {}).get("income_a"), (inf or {}).get("balance_a"), None, (inf or {}).get("info"), float(df["Close"].iloc[-1]))
+        dy = rt_.set_index("ratio").loc["Dividend yield", "valor"]
+        q = math.log(1 + dy) if dy and not np.isnan(dy) and 0 <= dy < 0.3 else 0.0
+    except Exception:
+        pass
+    x = ac.analizar_accion(a, df, mk, inf, dias=dias, rf_corto_cont=rf_c if not np.isnan(rf_c) else rf_c_mx,
+                           rf_largo=rf_l if not np.isnan(rf_l) else np.nan, prm=prm, montos=dict(montos), usdmxn=usdmxn, sp=sp, q=q, ancho=ancho)
+    if us and np.isnan(rf_c):
+        x["avisos"].append("Sin tasa de EE.UU. (^IRX): las opciones usan la tasa de Cetes.")
+    x["tasas"] = fuentes_t
+    x["q"] = q
+    return x
+
+
+def analisis_canasta(p: dict, r: dict | None = None) -> list[dict]:
+    """Análisis completo (secciones 4–13 de la plataforma) de cada acción de la canasta de la nota. Informativo."""
+    a = cm.activo_actual()
+    r = r or nt.calcular(p)
+    cap = r["capitales"]
+    rf_l, _ = cm.rf_largo()
+    out = []
+    for i, x in enumerate(p["acciones"]):
+        if not x.get("simbolo"):
+            continue
+        montos = tuple((pf, float(cap.iloc[i][pf])) for pf in p["perfiles"] if pf in cap.columns)
+        out.append(_analisis_accion((x["nombre"], x["simbolo"], x.get("mercado", ""), x.get("sector", ""), float(x.get("beta", 1.0))),
+                                    a["inicio"], a["fin"], int(p["dias"]), float(p["derivados"]["r_cont"]), float(rf_l), float(p["prm"]),
+                                    montos, float(p.get("usdmxn", 18.0)), float(p["derivados"].get("ancho", 0.05))))
+    return out
+
+
 def construir(base: dict, respuestas: dict | None = None, margenes: dict | None = None, aim_pct=None, ancho=0.05):
     """Parámetros completos de la nota con los datos de la sesión (mismo cálculo que usa el Excel)."""
     a = cm.activo_actual()
@@ -173,7 +235,7 @@ def nota_estructurada():
                 unsafe_allow_html=True)
     base = s["nota_base"]
     tabs = st.tabs(["1. Perfil", "2. Renta fija", "3. Capitales", "4. Futuros", "5. Opciones", "6. Asignación por perfil",
-                    "7. Resultados y ficha", "8. Reporte ejecutivo"])
+                    "7. Resultados y ficha", "8. Reporte ejecutivo", "9. Análisis por acción"])
     # ------------------------------------------------------------------ 1
     with tabs[0]:
         c1, c2 = st.columns([1, 1])
@@ -419,9 +481,134 @@ def nota_estructurada():
             "Acciones e IPC: Yahoo Finance (proveedor secundario, con retraso).",
             f"Fecha de consulta: {cm.dat.ahora_mx().strftime('%d/%m/%Y %H:%M')} (Ciudad de México)."]
         if st.button("Generar reporte ejecutivo (PDF)"):
-            st.session_state["nota_pdf"] = rn.pdf(p, r, rec, cm.dat.ahora_mx().strftime("%d/%m/%Y"), fuentes)
+            with st.spinner("Analizando la canasta para el reporte…"):
+                an = analisis_canasta(p, r)
+            st.session_state["nota_pdf"] = rn.pdf(p, r, rec, cm.dat.ahora_mx().strftime("%d/%m/%Y"), fuentes, an)
         if st.session_state.get("nota_pdf"):
             st.download_button("Descargar reporte ejecutivo", st.session_state["nota_pdf"], "reporte_ejecutivo_nota.pdf", "application/pdf")
-        st.caption("El Excel INTEGRAL (sección 15) incluye las hojas NOTA ESTRUCTURADA, PERFIL, RENTA FIJA y FUTUROS MULTIACTIVO con estos mismos datos.")
+        st.caption("El Excel INTEGRAL (sección 15) incluye las hojas de la nota y, por cada acción de la canasta, una hoja 'AN <ticker>' con su análisis completo.")
+    # ------------------------------------------------------------------ 9
+    with tabs[8]:
+        _tab_analisis(p, r)
     cm.registrar("Nota estructurada", {"inversion": base["inversion"], "dias": base["dias"], "respuestas": resp},
                  "renta fija + capitales + futuros + opciones", {pf: float(r["resumen"].set_index("perfil").loc[pf, "NE"]) for pf in p["perfiles"]})
+
+
+def _tab_analisis(p: dict, r: dict):
+    st.subheader("Análisis completo de cada acción de la canasta")
+    st.caption("Los mismos análisis de las secciones 4 a 13 de la plataforma, aplicados a cada emisora de la nota. Son informativos: "
+               "no cambian los pesos. Acciones de EE.UU. en dólares (tasas del Tesoro de Yahoo: ^IRX y ^TNX); de México en pesos.")
+    with st.spinner("Analizando las acciones de la canasta…"):
+        lista = analisis_canasta(p, r)
+    ok = [x for x in lista if "error" not in x]
+    for x in lista:
+        if "error" in x:
+            st.warning(f"{x['accion']['nombre']}: {x['error']}")
+    if not ok:
+        return
+    comp = pd.DataFrame([x["resumen"] for x in ok])
+    st.markdown("**Comparativo de la canasta**")
+    st.dataframe(comp, hide_index=True, width="stretch", column_config={c: st.column_config.NumberColumn(format="percent") for c in
+                 ["rend. período", "volatilidad anual", "máx. drawdown", "VaR 95% horizonte", "potencial DCF"]})
+    nombres = [f"{x['ficha']['empresa']} ({x['ficha']['ticker']})" for x in ok]
+    i = st.selectbox("Acción a analizar", range(len(ok)), format_func=lambda k: nombres[k])
+    x = ok[i]
+    f = x["ficha"]
+    m = st.columns(6)
+    m[0].metric("Precio", f"{f['precio']:,.2f} {f['moneda']}", help=f"Cierre del {f['fecha']} (Yahoo Finance)")
+    m[1].metric("Rend. del período", f"{f['rend. período']:.1%}")
+    m[2].metric("Volatilidad anual", f"{f['volatilidad anual']:.1%}")
+    m[3].metric("Beta vs IPC", "—" if pd.isna(f["beta vs IPC"]) else f"{f['beta vs IPC']:.2f}")
+    m[4].metric("Beta vs S&P 500", "—" if pd.isna(f["beta vs S&P 500"]) else f"{f['beta vs S&P 500']:.2f}")
+    m[5].metric("Máx. drawdown", f"{f['máx. drawdown']:.1%}")
+    for av in x.get("avisos", []):
+        st.info(av)
+    sub = st.tabs(["Mercado y riesgo", "Técnico y tendencias", "Patrones (chartismo)", "Fundamentales y DCF", "Derivados y coberturas"])
+    serie = x["serie"]
+    with sub[0]:
+        fig = go.Figure(go.Scatter(x=serie.index, y=serie["Cierre"], name="Cierre", line=dict(color=cm.AZUL)))
+        for n in (20, 50, 200):
+            sm = ta.sma(serie["Cierre"], n)
+            if sm.notna().any():
+                fig.add_scatter(x=sm.index, y=sm, name=f"SMA{n}", opacity=0.7)
+        fig.update_layout(height=360, template=cm.PLANTILLA_PLOTLY, title=f"{f['empresa']}: cierre y medias móviles ({f['moneda']})")
+        st.plotly_chart(fig, width="stretch")
+        st.markdown("**VaR y Expected Shortfall** (rendimientos logarítmicos diarios; horizonte = plazo de la nota, √t)")
+        st.dataframe(x["riesgo"].round(2), hide_index=True, width="stretch")
+        c1, c2 = st.columns(2)
+        c1.markdown("**Sensibilidad al mercado (β × choque del IPC)**")
+        c1.dataframe(x["sensibilidad"].round(2), hide_index=True, width="stretch")
+        c2.markdown("**Posición en la nota y liquidez**")
+        c2.dataframe(pd.DataFrame([{"concepto": k, "valor": v} for k, v in f.items() if k.startswith("$ ") or k in
+                                   ("volumen promedio", "Amihud ×1e6", "beta usada en la nota", "R² vs IPC", "observaciones")]),
+                     hide_index=True, width="stretch")
+    with sub[1]:
+        st.markdown("**Indicadores y señales**")
+        st.dataframe(x["tecnico"].round(2), hide_index=True, width="stretch")
+        rsi = ta.rsi_wilder(serie["Cierre"], 14)
+        fr = go.Figure(go.Scatter(x=rsi.index, y=rsi, name="RSI 14", line=dict(color=cm.TURQUESA)))
+        fr.add_hline(70, line_dash="dot", line_color=cm.ROJO); fr.add_hline(30, line_dash="dot", line_color=cm.VERDE)
+        fr.update_layout(height=250, template=cm.PLANTILLA_PLOTLY, title="RSI 14 (Wilder)", yaxis_range=[0, 100])
+        st.plotly_chart(fr, width="stretch")
+        st.markdown("**Tendencias**")
+        st.dataframe(x["tendencias"], hide_index=True, width="stretch")
+        reg, ce = x.get("regresion") or {}, x.get("cambio_estructural")
+        if reg:
+            st.caption(f"Regresión log-lineal: pendiente anualizada {reg['pendiente_anual_%']:.1f}%, R² {reg['r2']:.2f}, p-valor {reg['p_valor']:.3f}."
+                       + (f" Cambio estructural (Chow) más probable: {pd.Timestamp(ce['fecha_quiebre']).date()}, F = {ce['F']:.1f}, "
+                          f"p-valor nominal {ce['p_valor_nominal']:.3f} (indicativo)." if ce else ""))
+        if isinstance(x.get("fibonacci"), pd.DataFrame) and not x["fibonacci"].empty:
+            st.markdown("**Retrocesos de Fibonacci (último par de pivotes)**")
+            st.dataframe(x["fibonacci"].round(2), hide_index=True, width="stretch")
+    with sub[2]:
+        pat, sr = x.get("patrones", pd.DataFrame()), x.get("soportes", pd.DataFrame())
+        st.markdown("**Figuras detectadas**")
+        st.dataframe(pat, hide_index=True, width="stretch") if not pat.empty else st.info("No se detectaron figuras con los parámetros por omisión.")
+        st.markdown("**Soportes y resistencias**")
+        st.dataframe(sr.round(2), hide_index=True, width="stretch") if not sr.empty else st.info("Sin zonas con 2 o más toques.")
+        st.caption("Parámetros de la sección 7: ventana de pivotes 5, tolerancia 3%, profundidad 3%, mástil 8%. Descriptivo; no genera órdenes.")
+    with sub[3]:
+        if isinstance(x.get("estados"), pd.DataFrame):
+            st.markdown("**Estados financieros (resumen, proveedor: Yahoo Finance)**")
+            st.dataframe(x["estados"], width="stretch")
+        if isinstance(x.get("ratios"), pd.DataFrame):
+            st.markdown("**Razones financieras**")
+            st.dataframe(x["ratios"].round(4), hide_index=True, width="stretch")
+        d = x.get("dcf", {})
+        if "aviso" in d:
+            st.info(f"DCF: {d['aviso']}")
+        elif d:
+            mm = st.columns(4)
+            mm[0].metric("Valor DCF por acción", f"{d['valor_por_accion']:,.2f}", f"{d['potencial']:.1%} vs precio")
+            mm[1].metric("WACC", f"{d['parametros']['WACC']:.2%}")
+            mm[2].metric("Ke (CAPM)", f"{d['parametros']['Ke (CAPM)']:.2%}")
+            mm[3].metric("Peso del valor terminal", f"{d['peso_vt']:.0f}%")
+            st.dataframe(pd.DataFrame([{"supuesto": k, "valor": str(v)} for k, v in d["parametros"].items()]), hide_index=True, width="stretch")
+            st.dataframe(d["tabla"], hide_index=True, width="stretch")
+            st.markdown("**Sensibilidad del valor por acción (WACC × g)**")
+            st.dataframe(d["sensibilidad"].round(2), width="stretch")
+            st.caption("Supuestos por omisión de la sección 4 (crecimientos 6, 6, 5, 5, 4% y g = 3.5%): son hipótesis del analista. "
+                       "Para ajustarlos, analice la emisora en la sección 4.")
+    with sub[4]:
+        dv = x["derivados"]
+        st.markdown("**Opciones at-the-money (Black-Scholes y binomial CRR)**")
+        st.dataframe(dv["opciones"].round(4), hide_index=True, width="stretch")
+        st.markdown("**Estrategias sobre esta acción** (por acción, vencimiento = plazo de la nota)")
+        st.dataframe(dv["estrategias"].round(4), hide_index=True, width="stretch",
+                     column_config={"costo % del precio": st.column_config.NumberColumn(format="percent")})
+        st.markdown("**Futuros y cobertura con el índice**")
+        st.dataframe(pd.DataFrame([{"concepto": k, "valor": v} for k, v in dv["cobertura"].items()]).astype({"valor": str}),
+                     hide_index=True, width="stretch")
+        st.caption("Tasas usadas: " + " · ".join(x.get("tasas", [])) + f". Dividendo continuo q = {x.get('q', 0):.2%}. "
+                   "Primas teóricas; las opciones sobre acciones mexicanas pueden no tener mercado listado en MexDer.")
+    st.markdown("---")
+    st.subheader("Riesgo de tasas de la renta fija de la nota (derivados de tasas, caps y floors)")
+    st.dataframe(ac.riesgo_tasas(p, r).round(2), hide_index=True, width="stretch")
+    c = st.columns(2)
+    sig = c[0].number_input("Volatilidad lognormal para caps/floors % (supuesto del analista)", value=20.0, step=1.0) / 100
+    dist = c[1].number_input("Distancia del strike a la tasa de referencia (pb)", value=50.0, step=25.0) / 10000
+    ref = float(p["renta_fija_in"]["tasas"].get("tiie_fondeo") or p["rf_anual"])
+    st.dataframe(ac.cap_floor_renta_fija(p, r, ref, sig, dist).round(6), hide_index=True, width="stretch")
+    st.caption("DV01 = monto × duración × 0.0001. Choques paralelos aproximados por duración. Caps y floors: Black-76 sobre la TIIE de Fondeo, "
+               "plazo de la nota; son instrumentos OTC y la prima es teórica. Un floor protege el ingreso de BONDES F ante bajas de tasas.")
+

@@ -192,8 +192,20 @@ def params_integral():
         "rsi_wilder": {n: float(ta.rsi_wilder(datos["Close"], n).iloc[-1]) for n in (9, 14, 25)},
         "primas_obs": {}, "f_obs": f_obs, "n_fut": n_fut, "mult_fut": m_fut, "mult": 100,
         "confianza": 0.95, "monto": 1_000_000.0, "dias_var": max((prox - hoy).days, 1),
-        "nota": _nota_vigente(r.get("nota_params")),
+        "nota": _con_analisis(_nota_vigente(r.get("nota_params"))),
     }, None
+
+
+def _con_analisis(pn):
+    """Agrega a la nota el análisis completo de cada acción de la canasta (hojas AN <ticker> del Excel)."""
+    if pn:
+        from . import p_nota
+        try:
+            pn["analisis_canasta"] = p_nota.analisis_canasta(pn)
+        except Exception as e:  # el Excel se genera aunque falle el análisis de alguna acción
+            pn["analisis_canasta"] = []
+            st.warning(f"No se pudo analizar la canasta para el Excel: {e}")
+    return pn
 
 
 def _nota_vigente(guardada):

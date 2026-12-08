@@ -12,7 +12,7 @@ import pandas as pd  # noqa: E402
 from . import perfil as pfm  # noqa: E402
 
 
-def pdf(p: dict, r: dict, recomendado: str, fecha: str, fuentes: list[str]) -> bytes:
+def pdf(p: dict, r: dict, recomendado: str, fecha: str, fuentes: list[str], analisis: list[dict] | None = None) -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import letter
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -34,6 +34,8 @@ def pdf(p: dict, r: dict, recomendado: str, fecha: str, fuentes: list[str]) -> b
         d = df[cols] if cols else df
         fmt = fmt or {}
         def f(c, v):
+            if isinstance(v, (float, np.floating)) and np.isnan(v):
+                return "—"
             if c in fmt:
                 try:
                     return fmt[c].format(v)
@@ -105,6 +107,58 @@ def pdf(p: dict, r: dict, recomendado: str, fecha: str, fuentes: list[str]) -> b
           {"apalancamiento (nocional/inversión)": "{:.2f}×"})
     E.append(Spacer(1, 4))
     tabla(r["opciones"], ["perfil", "estrategia", "contratos", "costo neto por unidad", "break-even"])
+    ok = [x for x in (analisis or []) if "error" not in x]
+    if ok:
+        E.append(PageBreak())
+        E.append(Paragraph("Análisis de las acciones de la canasta", h2))
+        E.append(Paragraph("Análisis de la plataforma (mercado, técnico, patrones, riesgo, fundamentales, DCF y derivados) aplicados a cada "
+                           "emisora de la nota. Son informativos: no cambian los pesos de la nota.", body))
+        comp = pd.DataFrame([x["resumen"] for x in ok])
+        tabla(comp, ["empresa", "mercado", "rend. período", "volatilidad anual", "beta vs IPC", "máx. drawdown", "VaR 95% horizonte",
+                     "tendencia primaria", "potencial DCF"],
+              {k: "{:.1%}" for k in ["rend. período", "volatilidad anual", "máx. drawdown", "VaR 95% horizonte", "potencial DCF"]})
+        fig, ax = plt.subplots(figsize=(7.2, 2.8))
+        ax.scatter(comp["volatilidad anual"], comp["rend. período"], color="#14B8C4", edgecolor="#0B1F3A", s=40)
+        for _, z in comp.iterrows():
+            ax.annotate(z["empresa"], (z["volatilidad anual"], z["rend. período"]), fontsize=7, xytext=(4, 3), textcoords="offset points")
+        ax.set_xlabel("Volatilidad anual"); ax.set_ylabel("Rendimiento del período"); ax.grid(alpha=.3)
+        ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.1%}")); ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
+        b = io.BytesIO(); fig.savefig(b, format="png", dpi=140, bbox_inches="tight"); plt.close(fig)
+        E.append(Image(io.BytesIO(b.getvalue()), width=17 * cm, height=6.4 * cm))
+        for x in ok:
+            fi, rs = x["ficha"], x["resumen"]
+            E.append(Paragraph(f"{fi['empresa']} ({fi['ticker']}) · {fi['mercado']} · {fi['sector']}", h2))
+            bpart = f"beta vs IPC {fi['beta vs IPC']:.2f}" if not pd.isna(fi["beta vs IPC"]) else "beta vs IPC n/d"
+            if not pd.isna(fi.get("beta vs S&P 500", np.nan)):
+                bpart += f", vs S&P 500 {fi['beta vs S&P 500']:.2f}"
+            E.append(Paragraph(f"<b>Mercado y riesgo:</b> precio {fi['precio']:,.2f} {fi['moneda']} ({fi['fecha']}); rendimiento del período "
+                               f"{fi['rend. período']:.1%}; volatilidad {fi['volatilidad anual']:.1%}; {bpart}; máximo drawdown "
+                               f"{fi['máx. drawdown']:.1%}; VaR histórico 95% en el horizonte {rs['VaR 95% horizonte']:.1%}.", body))
+            tec = x.get("tecnico", pd.DataFrame())
+            tend = x.get("tendencias", pd.DataFrame())
+            txt_t = "; ".join(f"{t['horizonte']}: {t['dirección']}" for _, t in tend.iterrows()) if not tend.empty else "sin datos"
+            sen = "; ".join(f"{t['indicador']}: {t['lectura']}" for _, t in tec.head(5).iterrows()) if not tec.empty else ""
+            E.append(Paragraph(f"<b>Técnico:</b> tendencias — {txt_t}. Señales — {sen}.", body))
+            pat = x.get("patrones", pd.DataFrame())
+            if isinstance(pat, pd.DataFrame) and not pat.empty and "figura" in pat:
+                E.append(Paragraph("<b>Patrones:</b> " + "; ".join(f"{z['figura']} ({z.get('estado', '')})" for _, z in pat.head(6).iterrows()) + ".", body))
+            d = x.get("dcf", {})
+            if d and "aviso" not in d:
+                E.append(Paragraph(f"<b>Valuación DCF (supuestos por omisión):</b> valor por acción {d['valor_por_accion']:,.2f} vs precio "
+                                   f"{d['precio']:,.2f} ({d['potencial']:+.1%}); WACC {d['parametros']['WACC']:.2%}; valor terminal "
+                                   f"{d['peso_vt']:.0f}% del valor de la empresa.", body))
+            elif d:
+                E.append(Paragraph(f"<b>Valuación DCF:</b> no calculada — {d['aviso']}", body))
+            dv = x["derivados"]
+            o = dv["opciones"].set_index("opción")
+            est = dv["estrategias"].set_index("estrategia")
+            cob = dv["cobertura"]
+            txt_c = (f" Cobertura con {cob['índice para cubrir']}: {cob['contratos para cubrir (β·V / F·M)']:.2f} contratos "
+                     f"(≈{cob['contratos enteros']}) para la posición de la nota." if "contratos enteros" in cob else "")
+            E.append(Paragraph(f"<b>Derivados:</b> call ATM {o.iloc[0]['prima BSM']:,.2f} y put ATM {o.iloc[1]['prima BSM']:,.2f} (Black-Scholes); "
+                               f"floor 95% cuesta {est.loc['Floor (put comprada)', 'costo % del precio']:.1%} del precio y el collar 95–105% "
+                               f"{est.loc['Collar', 'costo % del precio']:+.1%}.{txt_c}", body))
+        E.append(Paragraph("Detalle completo (indicadores, figuras, estados financieros, sensibilidades) en las hojas 'AN &lt;ticker&gt;' del Excel.", small))
     E.append(Paragraph("Riesgos principales", h2))
     for t in ["Mercado: precios de acciones, futuros y opciones pueden moverse en contra; los escenarios son hipótesis, no pronósticos.",
               "Tasas: la renta fija que se vende antes de su vencimiento pierde valor si suben las tasas (duración).",
